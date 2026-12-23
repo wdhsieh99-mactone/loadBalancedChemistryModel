@@ -29,6 +29,7 @@ License
 #include "LoadBalancedTDACChemistryModel.H"
 #include "UniformField.H"
 #include "localEulerDdtScheme.H"
+#include <cmath>
 
 
 
@@ -371,7 +372,7 @@ void Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>::solveCell
     Field<scalar>& c0 = cData.c0();
     for (label i=0; i<this->nSpecie_; i++)
     {
-        c[i] = cData.rho()*cData.phiq()[i]/this->specieThermo_[i].W();
+        c[i] = max(cData.rho()*cData.phiq()[i]/this->specieThermo_[i].W(), scalar(0));
         c0[i] = c[i];
     }
 
@@ -405,7 +406,7 @@ void Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>::solveCell
             // Solve the reduced set of ODE
             this->solve
             (
-                this->simplifiedC_, cData.T(), cData.T(), dt, cData.deltaTChem()
+                this->simplifiedC_, cData.T(), cData.p(), dt, cData.deltaTChem()
             );
 
             for (label i=0; i<this->NsDAC_; ++i)
@@ -418,6 +419,13 @@ void Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>::solveCell
             this->solve(c, cData.T(), cData.p(), dt, cData.deltaTChem());
         }
         timeLeft -= dt;
+    }
+
+    // Clip to non-negative: prevent tiny negative ODE outputs from accumulating
+    // in RR_ and ISAT leaves (matches LoadBalancedChemistryModel clip patch)
+    for (label i=0; i<this->nSpecie_; i++)
+    {
+        c[i] = max(c[i], scalar(0));
     }
 
     {
@@ -497,18 +505,31 @@ bool Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
      && tabPtr->retrieve(cData.phiq(), Rphiq_)
     )
     {
+        // Reject non-finite or grossly unphysical ISAT extrapolations and
+        // fall back to exact solve; clamp tiny roundoff noise to [0, 1].
+        const scalar yiTol = 1e-6;
+        for (label i=0; i<this->nSpecie(); ++i)
+        {
+            const scalar yi = Rphiq_[i];
+            if (!std::isfinite(yi) || yi < -yiTol || yi > 1.0 + yiTol)
+            {
+                return false;
+            }
+        }
+
         // Note: first nSpecie entries are the Yi values in phiq
         Field<scalar>& c = cData.c();
         Field<scalar>& c0 = cData.c0();
         for (label i=0; i<this->nSpecie_; i++)
         {
-            c0[i] = cData.rho()*cData.phiq()[i]/this->specieThermo_[i].W();
+            c0[i] = max(cData.rho()*cData.phiq()[i]/this->specieThermo_[i].W(), scalar(0));
         }
 
         // Retrieved solution stored in Rphiq_
         for (label i=0; i<this->nSpecie(); ++i)
         {
-            c[i] = cData.rho()*Rphiq_[i]/this->specieThermo_[i].W();
+            const scalar yiClamped = min(max(Rphiq_[i], scalar(0)), scalar(1));
+            c[i] = cData.rho()*yiClamped/this->specieThermo_[i].W();
         }
         return true;
     }
@@ -545,7 +566,7 @@ void Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
 
     forAll(c, i)
     {
-        Rphiq_[i] = c[i]/cData.rho()*this->specieThermo_[i].W();
+        Rphiq_[i] = max(c[i]/cData.rho()*this->specieThermo_[i].W(), scalar(0));
     }
     if (tabPtr->variableTimeStep())
     {
@@ -563,10 +584,13 @@ void Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
 
     // If tabulation is used, we add the information computed here to
     // the stored points (either expand or add)
+    // Use a temporary buffer so retrieve() does not overwrite the exact
+    // solved Rphiq_ vector before tabPtr->add().
+    scalarField tmpRphiq(Rphiq_.size(), Zero);
     if 
     (
         tabPtr->active() 
-        && !tabPtr->retrieve(cData.phiq(), Rphiq_)
+        && !tabPtr->retrieve(cData.phiq(), tmpRphiq)
     )
     {
         if (this->mechRed()->active())
@@ -686,12 +710,24 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
         scalar pi = p[celli];
         scalar Ti = T[celli];
 
+        // Skip cold cells below Treact (matches LoadBalancedChemistryModel)
+        // to avoid polluting ISAT trees and wasting MPI streaming.
+        if (Ti <= this->Treact_)
+        {
+            for (label i=0; i<this->nSpecie_; i++)
+            {
+                this->RR_[i][celli] = 0;
+            }
+            continue;
+        }
+
         for (label i=0; i<this->nSpecie_; i++)
         {
             const volScalarField& Yi = this->Y_[i];
-            c[i] = rhoi*Yi[celli]/this->specieThermo_[i].W();
+            const scalar YiVal = max(Yi[celli], scalar(0));
+            c[i] = rhoi*YiVal/this->specieThermo_[i].W();
             c0[i] = c[i];
-            phiq[i] = Yi[celli];
+            phiq[i] = YiVal;
         }
         phiq[this->nSpecie()] = Ti;
         phiq[this->nSpecie() + 1] = pi;
@@ -708,19 +744,41 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
         // When tabulation is active (short-circuit evaluation for retrieve)
         // It first tries to retrieve the solution of the system with the
         // information stored through the tabulation method
+        bool validRetrieve = false;
         if
         (
             this->tabulation_->active()
          && this->tabulation_->retrieve(phiq, Rphiq_)
         )
         {
-            // Retrieved solution stored in Rphiq_
+            // Validate retrieved ISAT composition before accepting hit
+            const scalar yiTol = 1e-6;
+            validRetrieve = true;
             for (label i=0; i<this->nSpecie(); ++i)
             {
-                c[i] = rhoi*Rphiq_[i]/this->specieThermo_[i].W();
+                const scalar yi = Rphiq_[i];
+                if (!std::isfinite(yi) || yi < -yiTol || yi > 1.0 + yiTol)
+                {
+                    validRetrieve = false;
+                    break;
+                }
+            }
+        }
+
+        if (validRetrieve)
+        {
+            // Retrieved solution stored in Rphiq_ (clamped to [0, 1])
+            for (label i=0; i<this->nSpecie(); ++i)
+            {
+                const scalar yiClamped = min(max(Rphiq_[i], scalar(0)), scalar(1));
+                c[i] = rhoi*yiClamped/this->specieThermo_[i].W();
             }
 
             searchISATCpuTime_ += clockTime_.timeIncrement();
+
+            deltaTMin = min(this->deltaTChem_[celli], deltaTMin);
+            this->deltaTChem_[celli] =
+                min(this->deltaTChem_[celli], this->deltaTChemMax_);
         
             // Set the RR vector (used in the solver)
             for (label i=0; i<this->nSpecie_; ++i)
@@ -933,12 +991,12 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
         //                      Update Table for Remote cells
         // =====================================================================
 
-        // Remote cells are all from start to end 
+        // Remote cells are indices [0, end): SubList takes (list, size, start)
         SubList<TDACDataContainer*> remoteComputedCells
         (
             cellList,
-            0,
-            end
+            end,
+            0
         );
 
         for (const auto& cDataPtr : remoteComputedCells)
