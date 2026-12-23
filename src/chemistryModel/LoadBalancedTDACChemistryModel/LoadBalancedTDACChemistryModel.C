@@ -29,7 +29,49 @@ License
 #include "LoadBalancedTDACChemistryModel.H"
 #include "UniformField.H"
 #include "localEulerDdtScheme.H"
+#include "PstreamReduceOps.H"
 #include <cmath>
+
+#ifndef LoadBalancedTDACYiGuard_DEFINED
+#define LoadBalancedTDACYiGuard_DEFINED
+namespace Foam
+{
+struct LoadBalancedTDACYiGuard
+{
+    scalar tol = 1e-4;
+    label localHits = 0;
+    label localRejNf = 0;
+    label localRejUnder = 0;
+    label localRejOver = 0;
+    label lookupLHits = 0;
+    label lookupLRejNf = 0;
+    label lookupLRejUnder = 0;
+    label lookupLRejOver = 0;
+    label lookupRHits = 0;
+    label lookupRRejNf = 0;
+    label lookupRRejUnder = 0;
+    label lookupRRejOver = 0;
+    scalar minYi = GREAT;
+    scalar maxYi = -GREAT;
+
+    void reset(const scalar t)
+    {
+        tol = t;
+        localHits = localRejNf = localRejUnder = localRejOver = 0;
+        lookupLHits = lookupLRejNf = lookupLRejUnder = lookupLRejOver = 0;
+        lookupRHits = lookupRRejNf = lookupRRejUnder = lookupRRejOver = 0;
+        minYi = GREAT;
+        maxYi = -GREAT;
+    }
+};
+
+inline LoadBalancedTDACYiGuard& loadBalancedTDACYiGuard()
+{
+    static LoadBalancedTDACYiGuard guard;
+    return guard;
+}
+}
+#endif
 
 
 
@@ -507,15 +549,48 @@ bool Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
     {
         // Reject non-finite or grossly unphysical ISAT extrapolations and
         // fall back to exact solve; clamp tiny roundoff noise to [0, 1].
-        const scalar yiTol = 1e-6;
+        LoadBalancedTDACYiGuard& guard = loadBalancedTDACYiGuard();
+        const scalar yiTol = guard.tol;
+        bool sawNf = false;
+        bool sawUnder = false;
+        bool sawOver = false;
         for (label i=0; i<this->nSpecie(); ++i)
         {
             const scalar yi = Rphiq_[i];
-            if (!std::isfinite(yi) || yi < -yiTol || yi > 1.0 + yiTol)
+            if (!std::isfinite(yi))
             {
-                return false;
+                sawNf = true;
+                continue;
+            }
+            if (yi < guard.minYi) guard.minYi = yi;
+            if (yi > guard.maxYi) guard.maxYi = yi;
+            if (yi < -yiTol)
+            {
+                sawUnder = true;
+            }
+            else if (yi > 1.0 + yiTol)
+            {
+                sawOver = true;
             }
         }
+        if (sawNf || sawUnder || sawOver)
+        {
+            if (isLocal)
+            {
+                if (sawNf) guard.lookupLRejNf++;
+                else if (sawUnder) guard.lookupLRejUnder++;
+                else guard.lookupLRejOver++;
+            }
+            else
+            {
+                if (sawNf) guard.lookupRRejNf++;
+                else if (sawUnder) guard.lookupRRejUnder++;
+                else guard.lookupRRejOver++;
+            }
+            return false;
+        }
+        if (isLocal) guard.lookupLHits++;
+        else guard.lookupRHits++;
 
         // Note: first nSpecie entries are the Yi values in phiq
         Field<scalar>& c = cData.c();
@@ -677,6 +752,19 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
 
     this->resetTabulationResults();
 
+    // Reset per-step ISAT bounds guard diagnostics (configurable via
+    // LoadBalancedTDACCoeffs.isatYiTol, default 1e-4).
+    const scalar isatYiTol =
+        this->found("LoadBalancedTDACCoeffs")
+      ? this->subDict("LoadBalancedTDACCoeffs").template getOrDefault<scalar>
+        (
+            "isatYiTol",
+            1e-4
+        )
+      : scalar(1e-4);
+    LoadBalancedTDACYiGuard& yiGuard = loadBalancedTDACYiGuard();
+    yiGuard.reset(isatYiTol);
+
     // Average number of active species
     scalar nActiveSpecies = 0;
     scalar nAvg = 0;
@@ -752,16 +840,40 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
         )
         {
             // Validate retrieved ISAT composition before accepting hit
-            const scalar yiTol = 1e-6;
-            validRetrieve = true;
+            const scalar yiTol = yiGuard.tol;
+            bool sawNf = false;
+            bool sawUnder = false;
+            bool sawOver = false;
             for (label i=0; i<this->nSpecie(); ++i)
             {
                 const scalar yi = Rphiq_[i];
-                if (!std::isfinite(yi) || yi < -yiTol || yi > 1.0 + yiTol)
+                if (!std::isfinite(yi))
                 {
-                    validRetrieve = false;
-                    break;
+                    sawNf = true;
+                    continue;
                 }
+                if (yi < yiGuard.minYi) yiGuard.minYi = yi;
+                if (yi > yiGuard.maxYi) yiGuard.maxYi = yi;
+                if (yi < -yiTol)
+                {
+                    sawUnder = true;
+                }
+                else if (yi > 1.0 + yiTol)
+                {
+                    sawOver = true;
+                }
+            }
+            if (sawNf || sawUnder || sawOver)
+            {
+                if (sawNf) yiGuard.localRejNf++;
+                else if (sawUnder) yiGuard.localRejUnder++;
+                else yiGuard.localRejOver++;
+                validRetrieve = false;
+            }
+            else
+            {
+                yiGuard.localHits++;
+                validRetrieve = true;
             }
         }
 
@@ -1072,6 +1184,64 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
             this->cpuAddFile_()
                 << this->time().timeOutputValue()
                 << "    " << addNewLeafCpuTime_ << endl;
+
+            // Aggregate per-step ISAT yiGuard diagnostics across ranks
+            const label myRej =
+                yiGuard.localRejNf + yiGuard.localRejUnder + yiGuard.localRejOver
+              + yiGuard.lookupLRejNf + yiGuard.lookupLRejUnder + yiGuard.lookupLRejOver
+              + yiGuard.lookupRRejNf + yiGuard.lookupRRejUnder + yiGuard.lookupRRejOver;
+            label maxRej = myRej;
+            reduce(maxRej, maxOp<label>());
+            label maxRejRank =
+                (myRej == maxRej && maxRej > 0) ? Pstream::myProcNo() : -1;
+            reduce(maxRejRank, maxOp<label>());
+
+            label lHit = yiGuard.localHits;
+            label lNf = yiGuard.localRejNf;
+            label lUn = yiGuard.localRejUnder;
+            label lOv = yiGuard.localRejOver;
+            label llHit = yiGuard.lookupLHits;
+            label llNf = yiGuard.lookupLRejNf;
+            label llUn = yiGuard.lookupLRejUnder;
+            label llOv = yiGuard.lookupLRejOver;
+            label lrHit = yiGuard.lookupRHits;
+            label lrNf = yiGuard.lookupRRejNf;
+            label lrUn = yiGuard.lookupRRejUnder;
+            label lrOv = yiGuard.lookupRRejOver;
+            scalar minYi = yiGuard.minYi;
+            scalar maxYi = yiGuard.maxYi;
+
+            reduce(lHit, sumOp<label>());
+            reduce(lNf, sumOp<label>());
+            reduce(lUn, sumOp<label>());
+            reduce(lOv, sumOp<label>());
+            reduce(llHit, sumOp<label>());
+            reduce(llNf, sumOp<label>());
+            reduce(llUn, sumOp<label>());
+            reduce(llOv, sumOp<label>());
+            reduce(lrHit, sumOp<label>());
+            reduce(lrNf, sumOp<label>());
+            reduce(lrUn, sumOp<label>());
+            reduce(lrOv, sumOp<label>());
+            reduce(minYi, minOp<scalar>());
+            reduce(maxYi, maxOp<scalar>());
+
+            const label lRej = lNf + lUn + lOv;
+            const label llRej = llNf + llUn + llOv;
+            const label lrRej = lrNf + lrUn + lrOv;
+            const scalar dispMinYi = (minYi == GREAT) ? scalar(0) : minYi;
+            const scalar dispMaxYi = (maxYi == -GREAT) ? scalar(0) : maxYi;
+
+            Info<< "ISAT yiGuard (tol=" << yiGuard.tol
+                << "): local[hit=" << lHit << ", rej=" << lRej
+                << "(nf=" << lNf << ", <0=" << lUn << ", >1=" << lOv << ")]"
+                << " lookupL[hit=" << llHit << ", rej=" << llRej
+                << "(nf=" << llNf << ", <0=" << llUn << ", >1=" << llOv << ")]"
+                << " lookupR[hit=" << lrHit << ", rej=" << lrRej
+                << "(nf=" << lrNf << ", <0=" << lrUn << ", >1=" << lrOv << ")]"
+                << " worst[minYi=" << dispMinYi << ", maxYi=" << dispMaxYi << "]"
+                << " maxRejRank=" << maxRejRank << "(n=" << maxRej << ")"
+                << endl;
         }
     }
 
