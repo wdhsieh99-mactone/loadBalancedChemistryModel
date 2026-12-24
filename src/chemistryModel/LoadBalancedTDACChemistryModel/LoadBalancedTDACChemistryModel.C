@@ -39,6 +39,7 @@ namespace Foam
 struct LoadBalancedTDACYiGuard
 {
     scalar tol = 1e-4;
+    bool updateLocalTableForRemoteCells = false;
     label localHits = 0;
     label localRejNf = 0;
     label localRejUnder = 0;
@@ -53,15 +54,26 @@ struct LoadBalancedTDACYiGuard
     label lookupRRejOver = 0;
     scalar minYi = GREAT;
     scalar maxYi = -GREAT;
+    label localSolveN = 0;
+    scalar localSolveTime = 0;
+    label remoteSolveN = 0;
+    scalar remoteSolveTime = 0;
+    label sendCells = 0;
+    label recvCells = 0;
+    label remoteAddN = 0;
+    scalar remoteAddTime = 0;
 
-    void reset(const scalar t)
+    void reset(const scalar t, const bool updRemote)
     {
         tol = t;
+        updateLocalTableForRemoteCells = updRemote;
         localHits = localRejNf = localRejUnder = localRejOver = 0;
         lookupLHits = lookupLRejNf = lookupLRejUnder = lookupLRejOver = 0;
         lookupRHits = lookupRRejNf = lookupRRejUnder = lookupRRejOver = 0;
         minYi = GREAT;
         maxYi = -GREAT;
+        localSolveN = remoteSolveN = sendCells = recvCells = remoteAddN = 0;
+        localSolveTime = remoteSolveTime = remoteAddTime = 0;
     }
 };
 
@@ -517,7 +529,20 @@ void Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
 
         // Add the time required to solve this particle to the list 
         // as seconds
-        cDataPtr->cpuTime() = duration.count()*1.0E-6;
+        const scalar solveSec = duration.count()*1.0E-6;
+        cDataPtr->cpuTime() = solveSec;
+
+        LoadBalancedTDACYiGuard& guard = loadBalancedTDACYiGuard();
+        if (isLocal)
+        {
+            guard.localSolveN++;
+            guard.localSolveTime += solveSec;
+        }
+        else
+        {
+            guard.remoteSolveN++;
+            guard.remoteSolveTime += solveSec;
+        }
 
         // Add to table
         // Does not recompute the reduced reaction mechanism as it was just 
@@ -753,7 +778,8 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
     this->resetTabulationResults();
 
     // Reset per-step ISAT bounds guard diagnostics (configurable via
-    // LoadBalancedTDACCoeffs.isatYiTol, default 1e-4).
+    // LoadBalancedTDACCoeffs.isatYiTol, default 1e-4;
+    // LoadBalancedTDACCoeffs.updateLocalTableForRemoteCells, default false).
     const scalar isatYiTol =
         this->found("LoadBalancedTDACCoeffs")
       ? this->subDict("LoadBalancedTDACCoeffs").template getOrDefault<scalar>
@@ -762,8 +788,16 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
             1e-4
         )
       : scalar(1e-4);
+    const bool updRemoteTable =
+        this->found("LoadBalancedTDACCoeffs")
+      ? this->subDict("LoadBalancedTDACCoeffs").template getOrDefault<bool>
+        (
+            "updateLocalTableForRemoteCells",
+            false
+        )
+      : false;
     LoadBalancedTDACYiGuard& yiGuard = loadBalancedTDACYiGuard();
-    yiGuard.reset(isatYiTol);
+    yiGuard.reset(isatYiTol, updRemoteTable);
 
     // Average number of active species
     scalar nActiveSpecies = 0;
@@ -1028,6 +1062,8 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
         {
             processorCellsPtr[i] = &processorCells[i];
         }
+        yiGuard.recvCells = processorCells.size();
+        yiGuard.sendCells = start;
 
         // Solve the local cells first
         solveCellList(localToComputeCells,true);
@@ -1103,21 +1139,29 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
         //                      Update Table for Remote cells
         // =====================================================================
 
-        // Remote cells are indices [0, end): SubList takes (list, size, start)
-        SubList<TDACDataContainer*> remoteComputedCells
-        (
-            cellList,
-            end,
-            0
-        );
-
-        for (const auto& cDataPtr : remoteComputedCells)
+        if (yiGuard.updateLocalTableForRemoteCells)
         {
-            // dereference pointer
-            const auto& cData = *cDataPtr;
+            // Remote cells are indices [0, end): SubList takes (list, size, start)
+            SubList<TDACDataContainer*> remoteComputedCells
+            (
+                cellList,
+                end,
+                0
+            );
 
-            // Add cell to ISAT table and log CPU time
-            addCellToTable(cData,true);
+            auto rStart = std::chrono::high_resolution_clock::now();
+            for (const auto& cDataPtr : remoteComputedCells)
+            {
+                // dereference pointer
+                const auto& cData = *cDataPtr;
+
+                // Add cell to ISAT table and log CPU time
+                addCellToTable(cData,true);
+                yiGuard.remoteAddN++;
+            }
+            auto rEnd = std::chrono::high_resolution_clock::now();
+            yiGuard.remoteAddTime =
+                std::chrono::duration_cast<std::chrono::microseconds>(rEnd-rStart).count()*1.0E-6;
         }
     }
 
@@ -1241,6 +1285,53 @@ Foam::scalar Foam::LoadBalancedTDACChemistryModel<ReactionThermo, ThermoType>
                 << "(nf=" << lrNf << ", <0=" << lrUn << ", >1=" << lrOv << ")]"
                 << " worst[minYi=" << dispMinYi << ", maxYi=" << dispMaxYi << "]"
                 << " maxRejRank=" << maxRejRank << "(n=" << maxRej << ")"
+                << endl;
+
+            // Aggregate split local/remote solve & load-balance stats
+            label lsN = yiGuard.localSolveN;
+            scalar lsSum = yiGuard.localSolveTime;
+            scalar lsMax = yiGuard.localSolveTime;
+            label rsN = yiGuard.remoteSolveN;
+            scalar rsSum = yiGuard.remoteSolveTime;
+            scalar rsMax = yiGuard.remoteSolveTime;
+            label sSum = yiGuard.sendCells;
+            label sMax = yiGuard.sendCells;
+            label rMax = yiGuard.recvCells;
+            label raN = yiGuard.remoteAddN;
+            scalar raMax = yiGuard.remoteAddTime;
+
+            reduce(lsN, sumOp<label>());
+            reduce(lsSum, sumOp<scalar>());
+            reduce(lsMax, maxOp<scalar>());
+            label lsMaxR = (yiGuard.localSolveTime == lsMax && lsMax > 0) ? Pstream::myProcNo() : -1;
+            reduce(lsMaxR, maxOp<label>());
+
+            reduce(rsN, sumOp<label>());
+            reduce(rsSum, sumOp<scalar>());
+            reduce(rsMax, maxOp<scalar>());
+            label rsMaxR = (yiGuard.remoteSolveTime == rsMax && rsMax > 0) ? Pstream::myProcNo() : -1;
+            reduce(rsMaxR, maxOp<label>());
+
+            reduce(sSum, sumOp<label>());
+            reduce(sMax, maxOp<label>());
+            label sMaxR = (yiGuard.sendCells == sMax && sMax > 0) ? Pstream::myProcNo() : -1;
+            reduce(sMaxR, maxOp<label>());
+
+            reduce(rMax, maxOp<label>());
+            label rMaxR = (yiGuard.recvCells == rMax && rMax > 0) ? Pstream::myProcNo() : -1;
+            reduce(rMaxR, maxOp<label>());
+
+            reduce(raN, sumOp<label>());
+            reduce(raMax, maxOp<scalar>());
+
+            Info<< "LBTDAC split: local[n=" << lsN << ", sum=" << lsSum
+                << ", max=" << lsMax << "(r=" << lsMaxR << ")]"
+                << " remote[n=" << rsN << ", sum=" << rsSum
+                << ", max=" << rsMax << "(r=" << rsMaxR << ")]"
+                << " send[sum=" << sSum << ", max=" << sMax << "(r=" << sMaxR << ")]"
+                << " recv[max=" << rMax << "(r=" << rMaxR << ")]"
+                << " updRemote=" << yiGuard.updateLocalTableForRemoteCells
+                << "(n=" << raN << ", maxAdd=" << raMax << ")"
                 << endl;
         }
     }
